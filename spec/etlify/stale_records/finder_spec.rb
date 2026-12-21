@@ -901,6 +901,26 @@ RSpec.describe Etlify::StaleRecords::Finder do
       expect(user_ids_for(:hubspot)).not_to include(user.id)
     end
 
+    it "compares a dependency reaching crm_synchronisations to the owner's own sync" do
+      allow(User).to receive(:etlify_crms).and_return(
+        {
+          hubspot: {
+            adapter: Etlify::Adapters::NullAdapter.new,
+            match_by: {property: :id, value: :id},
+            crm_object_type: "contacts",
+            dependencies: [:crm_synchronisations],
+          },
+        }
+      )
+      user = User.create!(email: "u@x.x", updated_at: now)
+      own_sync = create_sync!(user, crm: :hubspot, last_synced_at: now + 10)
+      other_crm_sync = create_sync!(user, crm: :other_crm, last_synced_at: now + 1)
+      CrmSynchronisation.where(id: own_sync.id).update_all(updated_at: now)
+      CrmSynchronisation.where(id: other_crm_sync.id).update_all(updated_at: now + 5)
+
+      expect(user_ids_for(:hubspot)).not_to include(user.id)
+    end
+
     it "children NULL updated_at does not mark stale unless owner newer" do
       user = User.create!(email: "u@x.x", updated_at: now)
       note = user.notes.create!(body: "n")
@@ -913,7 +933,7 @@ RSpec.describe Etlify::StaleRecords::Finder do
   # ---------------- Adapter portability (integration-level) -----------------
 
   describe "adapter portability (integration)" do
-    it "uses GREATEST on Postgres and MAX on SQLite with multiple deps" do
+    it "probes each dependency with EXISTS instead of aggregating its timestamps" do
       allow(User).to receive(:etlify_crms).and_return(
         {
           hubspot: {
@@ -926,12 +946,9 @@ RSpec.describe Etlify::StaleRecords::Finder do
       )
       relation = described_class.call(crm_name: :hubspot)[User][:hubspot]
       sql_query = relation.to_sql
-      adapter_name = ActiveRecord::Base.connection.adapter_name.to_s.downcase
-      if adapter_name.include?("postgres")
-        expect(sql_query).to match(/GREATEST\(/i)
-      else
-        expect(sql_query).to match(/MAX\(/i)
-      end
+
+      expect(sql_query.scan(/EXISTS \(/).size).to eq(2)
+      expect(sql_query).not_to match(/GREATEST\(|MAX\(/i)
     end
 
     it "generates executable SQL (proper quoting) on current DB" do
@@ -1475,20 +1492,6 @@ RSpec.describe Etlify::StaleRecords::Finder do
     let(:postgres) { instance_double(ActiveRecord::ConnectionAdapters::AbstractAdapter, adapter_name: "PostgreSQL") }
     let(:sqlite) { instance_double(ActiveRecord::ConnectionAdapters::AbstractAdapter, adapter_name: "SQLite") }
 
-    it "casts the epoch on PostgreSQL and uses DATETIME elsewhere" do
-      expect(described_class.send(:epoch_arel, postgres).to_sql)
-        .to include("CAST")
-      expect(described_class.send(:epoch_arel, sqlite).to_sql)
-        .to include("DATETIME")
-    end
-
-    it "picks GREATEST on PostgreSQL and MAX elsewhere" do
-      expect(described_class.send(:greatest_function_name, postgres))
-        .to eq("GREATEST")
-      expect(described_class.send(:greatest_function_name, sqlite))
-        .to eq("MAX")
-    end
-
     it "writes the epoch literal per adapter" do
       expect(described_class.send(:epoch_literal, postgres))
         .to eq("TIMESTAMP '1970-01-01 00:00:00'")
@@ -1500,7 +1503,7 @@ RSpec.describe Etlify::StaleRecords::Finder do
   # ------- Unparseable join SQL --------------------------------------------
 
   describe "when ActiveRecord join SQL cannot be parsed" do
-    it "falls back to the epoch literal instead of raising" do
+    it "leaves the dependency unwatched instead of raising" do
       conn = ActiveRecord::Base.connection
       relation = instance_double(ActiveRecord::Relation, to_sql: "SELECT 1")
       allow(relation).to receive(:joins).and_return(relation)
@@ -1512,10 +1515,11 @@ RSpec.describe Etlify::StaleRecords::Finder do
         model,
         User.reflect_on_association(:membership_labels),
         "updated_at",
-        conn
+        conn,
+        "CURRENT_TIMESTAMP"
       )
 
-      expect(sql).to eq(described_class.send(:epoch_literal, conn))
+      expect(sql).to be_nil
     end
   end
 end
