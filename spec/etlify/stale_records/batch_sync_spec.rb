@@ -680,4 +680,46 @@ RSpec.describe Etlify::StaleRecords::BatchSync do
       expect(crm_names).to eq(["hubspot", "salesforce"])
     end
   end
+
+  describe "incremental: option" do
+    it "runs a full pass when no previous pass is recorded" do
+      expect(Etlify::StaleRecords::Finder).to receive(:call)
+        .with(models: nil, crm_name: :hubspot, since: nil).and_call_original
+
+      stats = described_class.call(crm_name: :hubspot, incremental: true)
+
+      expect(stats[:since]).to be_nil
+    end
+
+    it "looks back from the start of the previous pass minus the overlap" do
+      first_pass_at = Time.utc(2030, 1, 1, 12, 0)
+      allow(Time).to receive(:current).and_return(first_pass_at)
+      described_class.call(crm_name: :hubspot)
+      expect(Etlify::StaleRecords::Finder).to receive(:call)
+        .with(models: nil, crm_name: :hubspot, since: first_pass_at - described_class::INCREMENTAL_OVERLAP)
+        .and_call_original
+
+      stats = described_class.call(crm_name: :hubspot, incremental: true)
+
+      expect(stats[:since]).to eq(first_pass_at - described_class::INCREMENTAL_OVERLAP)
+    end
+
+    it "keeps separate previous passes per CRM and models" do
+      described_class.call(crm_name: :salesforce)
+      expect(Etlify::StaleRecords::Finder).to receive(:call)
+        .with(models: [User], crm_name: :hubspot, since: nil).and_call_original
+
+      described_class.call(crm_name: :hubspot, models: [User], incremental: true)
+    end
+
+    it "does not record a pass cut short by a rate limit" do
+      create_user!(index: 1)
+      expect(Etlify::Synchronizer).to receive(:call).twice.and_return(:rate_limited)
+      described_class.call(async: false, crm_name: :hubspot)
+      expect(Etlify::StaleRecords::Finder).to receive(:call)
+        .with(models: nil, crm_name: :hubspot, since: nil).and_call_original
+
+      described_class.call(async: false, crm_name: :hubspot, incremental: true)
+    end
+  end
 end
