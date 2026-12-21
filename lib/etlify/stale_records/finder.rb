@@ -73,20 +73,37 @@ module Etlify
 
         # ---------- Core relation builder (Arel-based) ----------
 
+        # Alias of the joined crm_synchronisations row. A dependency chain may
+        # itself go through crm_synchronisations: under the bare table name its
+        # subquery would read its own row instead of the owner's last_synced_at.
+        SYNC_ALIAS = "etlify_owner_sync".freeze
+
         # Build the "stale" ids-only relation for one model/CRM.
         #
         # Strategy:
         #   - LEFT OUTER JOIN crm_synchronisations scoped to given CRM.
-        #   - WHERE (crm_sync.id IS NULL OR crm_sync.last_synced_at < threshold)
-        #   - threshold = GREATEST(owner.updated_at, deps.updated_at..., epoch)
+        #   - WHERE sync.id IS NULL
+        #       OR owner.updated_at > last_synced_at
+        #       OR EXISTS (dependency row updated after last_synced_at)
+        #       OR ...
         #   - SELECT "<owners>.<pk> AS id"
-        #   - Wrap in a subquery aliased as "etlify_stale_ids"
-        #   - Outer SELECT projects: etlify_stale_ids.id AS id, ordered ASC
+        #   - Wrap in a subquery aliased as "<owners>", ordered ASC by id,
+        #     then restrict it to stale_scope when configured.
+        #
+        # Each dependency is an EXISTS probe: a synced owner only costs the
+        # conditions evaluated until one holds, each one an index range scan
+        # on (foreign key, updated_at) where the application provides it,
+        # instead of a MAX over all its children for every dependency.
+        #
+        # The ORDER BY keeps the subquery from being flattened, so staleness
+        # is decided before stale_scope runs. When few records are stale, an
+        # expensive scope is then evaluated against a handful of ids, if at
+        # all, instead of against the whole table.
         def stale_relation_for(model, crm_name:)
           conn       = model.connection
           owner_tbl  = model.table_name
           owner_arel = arel_table(model)
-          crm_arel   = CrmSynchronisation.arel_table
+          sync_arel  = CrmSynchronisation.arel_table.alias(SYNC_ALIAS)
 
           # For STI subclasses, use the base class to build queries so Rails
           # does not inject WHERE type = '...' on the subquery alias (which
@@ -95,27 +112,30 @@ module Etlify
           query_class = sti_subclass?(model) ? model.base_class : model
 
           join_on =
-            crm_arel[:resource_type]
+            sync_arel[:resource_type]
             .eq(model.name)
-            .and(crm_arel[:resource_id].eq(owner_arel[model.primary_key]))
-            .and(crm_arel[:crm_name].eq(crm_name.to_s))
+            .and(sync_arel[:resource_id].eq(owner_arel[model.primary_key]))
+            .and(sync_arel[:crm_name].eq(crm_name.to_s))
 
           join_sql = owner_arel.create_join(
-            crm_arel, owner_arel.create_on(join_on), Arel::Nodes::OuterJoin
+            sync_arel, owner_arel.create_on(join_on), Arel::Nodes::OuterJoin
           )
 
-          threshold_expr = latest_timestamp_arel(model, crm_name: crm_name, conn: conn)
-          last_synced_expr =
-            Arel::Nodes::NamedFunction.new(
-              "COALESCE", [crm_arel[:last_synced_at], epoch_arel(conn)]
-            )
-          where_pred = crm_arel[:id].eq(nil).or(last_synced_expr.lt(threshold_expr))
+          last_synced_sql =
+            "COALESCE(#{q_alias(conn, SYNC_ALIAS)}.#{qc(conn, 'last_synced_at')}, #{epoch_literal(conn)})"
+          changed_sql = changed_since_last_sync_sql(
+            model,
+            crm_name: crm_name,
+            conn: conn,
+            last_synced_sql: last_synced_sql
+          )
+          where_pred = sync_arel[:id].eq(nil).or(Arel::Nodes::Grouping.new(Arel.sql(changed_sql)))
 
           # Exclude records that have exhausted their retry budget.
           max_errors = max_sync_errors_for(crm_name)
-          below_error_limit = crm_arel[:id].eq(nil).or(
+          below_error_limit = sync_arel[:id].eq(nil).or(
             Arel::Nodes::NamedFunction.new(
-              "COALESCE", [crm_arel[:error_count], Arel.sql("0")]
+              "COALESCE", [sync_arel[:error_count], Arel.sql("0")]
             ).lt(max_errors)
           )
           where_pred = where_pred.and(below_error_limit)
@@ -181,28 +201,19 @@ module Etlify
           end
         end
 
-        # ---------- Threshold (owner + dependencies) ----------
+        # ---------- Change detection (owner + dependencies) ----------
 
-        # Build an Arel expression representing the newest timestamp among:
-        #   - owner's timestamp column (updated_at or created_at)
-        #   - each configured dependency's newest timestamp
-        #   - epoch fallback when values are NULL or missing
-        def latest_timestamp_arel(model, crm_name:, conn:)
-          owner_arel = arel_table(model)
-          parts = []
+        # SQL condition true when the owner or one of its configured
+        # dependencies changed after last_synced_sql. A NULL timestamp never
+        # counts as a change. Returns a condition that never holds when
+        # nothing can change.
+        def changed_since_last_sync_sql(model, crm_name:, conn:, last_synced_sql:)
+          conditions = []
 
-          # Owner timestamp (prefer updated_at, fallback created_at, else epoch)
           owner_ts_col = timestamp_column_for_model(model)
-          owner_ts =
-            if owner_ts_col
-              Arel::Nodes::NamedFunction.new(
-                fn_coalesce(conn),
-                [owner_arel[owner_ts_col], epoch_arel(conn)]
-              )
-            else
-              epoch_arel(conn)
-            end
-          parts << owner_ts
+          if owner_ts_col
+            conditions << "#{qt(conn, model.table_name)}.#{qc(conn, owner_ts_col)} > #{last_synced_sql}"
+          end
 
           deps =
             Array(
@@ -213,89 +224,83 @@ module Etlify
             reflection = model.reflect_on_association(dep_name)
             next unless reflection
 
-            parts << dependency_max_timestamp_arel(model, reflection, conn)
+            condition = dependency_changed_sql(model, reflection, conn, last_synced_sql)
+            conditions << condition if condition
           end
 
-          greatest_arel(conn, *parts)
+          return "1 = 0" if conditions.empty?
+
+          conditions.map { |condition| "(#{condition})" }.join(" OR ")
         end
 
-        # Choose dependency strategy.
-        def dependency_max_timestamp_arel(model, reflection, conn)
-          if reflection.polymorphic? && reflection.macro == :belongs_to
-            # Safer fallback: do not scan the table for type discovery.
-            return epoch_arel(conn)
-          end
+        # Choose dependency strategy. Returns nil when the dependency cannot
+        # be watched.
+        def dependency_changed_sql(model, reflection, conn, last_synced_sql)
+          # Polymorphic belongs_to: do not scan the table for type discovery.
+          return nil if reflection.polymorphic? && reflection.macro == :belongs_to
 
           if reflection.through_reflection
-            return Arel.sql(
-              through_dependency_timestamp_sql(model, reflection, conn)
-            )
+            return through_dependency_changed_sql(model, reflection, conn, last_synced_sql)
           end
 
           if reflection.macro == :has_and_belongs_to_many
-            return Arel.sql(
-              habtm_dependency_timestamp_sql(model, reflection, conn)
-            )
+            return habtm_dependency_changed_sql(model, reflection, conn, last_synced_sql)
           end
 
-          direct_dependency_timestamp_arel(model, reflection, conn)
+          direct_dependency_changed_sql(model, reflection, conn, last_synced_sql)
         end
 
         # ---------- Direct associations (belongs_to / has_one / has_many) ---
 
-        def direct_dependency_timestamp_arel(model, reflection, conn)
+        def direct_dependency_changed_sql(model, reflection, conn, last_synced_sql)
           owner_arel = arel_table(model)
           ts_col = dep_timestamp_column(reflection.klass)
-          return epoch_arel(conn) unless ts_col
+          return nil unless ts_col
 
           dep_arel = reflection.klass.arel_table
 
           # The dispatcher routes polymorphic belongs_to, :through and HABTM
           # away, so only belongs_to, has_one and has_many reach this point.
-          sub =
+          preds =
             if reflection.macro == :belongs_to
               # Respect custom primary_key on the target.
               dep_pk =
                 reflection.options[:primary_key] ||
                 reflection.klass.primary_key
 
-              dep_arel
-                .project(dep_arel[ts_col])
-                .where(dep_arel[dep_pk].eq(owner_arel[reflection.foreign_key]))
-                .take(1)
+              [dep_arel[dep_pk].eq(owner_arel[reflection.foreign_key])]
             else
-              preds = [
+              owner_preds = [
                 dep_arel[reflection.foreign_key]
                   .eq(owner_arel[model.primary_key]),
               ]
 
               # Respect polymorphic :as on the dependency if present.
               if (poly_as = reflection.options[:as])
-                preds << dep_arel["#{poly_as}_type"].eq(model.name)
+                owner_preds << dep_arel["#{poly_as}_type"].eq(model.name)
               end
 
-              dep_arel
-                .project(
-                  Arel::Nodes::NamedFunction.new("MAX", [dep_arel[ts_col]])
-                )
-                .where(preds.reduce(&:and))
+              owner_preds
             end
+          preds << dep_arel[ts_col].gt(Arel.sql(last_synced_sql))
 
-          Arel::Nodes::NamedFunction.new(
-            fn_coalesce(conn),
-            [Arel::Nodes::Grouping.new(sub), epoch_arel(conn)]
-          )
+          sub =
+            dep_arel
+            .project(Arel.sql("1"))
+            .where(preds.reduce(&:and))
+
+          "EXISTS (#{sub.to_sql})"
         end
 
         # ----------------------------- HABTM -------------------------------
 
-        # Build MAX(timestamp) over the HABTM source table joined via the
-        # join table. Respect custom foreign keys when available.
-        def habtm_dependency_timestamp_sql(model, reflection, conn)
+        # A source row reached through the join table changed after the last
+        # sync. Respect custom foreign keys when available.
+        def habtm_dependency_changed_sql(model, reflection, conn, last_synced_sql)
           owner_tbl  = model.table_name
           source_tbl = reflection.klass.table_name
           ts_col     = dep_timestamp_column(reflection.klass)
-          return epoch_literal(conn) unless ts_col
+          return nil unless ts_col
 
           source_pk  =
             reflection.options[:association_primary_key] ||
@@ -310,27 +315,23 @@ module Etlify
           owner_fk   = reflection.foreign_key.to_s
           source_fk  = reflection.association_foreign_key.to_s
 
-          preds = []
-          preds << "#{jt_qt}.#{conn.quote_column_name(owner_fk)} = " \
-                   "#{conn.quote_table_name(owner_tbl)}." \
-                   "#{conn.quote_column_name(model.primary_key)}"
-          preds_sql = preds.map { |p| "(#{p})" }.join(" AND ")
-
           <<-SQL.squish
-            COALESCE((
-              SELECT MAX(#{source_qt}.#{source_tc})
+            EXISTS (
+              SELECT 1
               FROM #{jt_qt}
               INNER JOIN #{source_qt}
                 ON #{source_qt}.#{conn.quote_column_name(source_pk)} =
                    #{jt_qt}.#{conn.quote_column_name(source_fk)}
-              WHERE #{preds_sql}
-            ), #{epoch_literal(conn)})
+              WHERE #{jt_qt}.#{conn.quote_column_name(owner_fk)} =
+                    #{conn.quote_table_name(owner_tbl)}.#{conn.quote_column_name(model.primary_key)}
+                AND #{source_qt}.#{source_tc} > #{last_synced_sql}
+            )
           SQL
         end
 
         # Simplified handler for complex has_many :through :through cases
         # Uses ActiveRecord's own join building to handle nested :through associations
-        def through_via_activerecord_sql(model, reflection, ts_col, conn)
+        def through_via_activerecord_sql(model, reflection, ts_col, conn, last_synced_sql)
           owner_tbl = model.table_name
           target_tbl = reflection.klass.table_name
 
@@ -344,8 +345,8 @@ module Etlify
           if full_sql =~ /FROM "#{owner_tbl}"(.+?)WHERE/m
             joins_sql = $1.strip
           else
-            # Fallback to epoch if we can't parse
-            return epoch_literal(conn)
+            # Unparseable joins: the dependency is not watched.
+            return nil
           end
 
           # The chain's target is the last occurrence of its table. Rails
@@ -374,29 +375,30 @@ module Etlify
           joins_with_alias.gsub!(/"#{Regexp.escape(owner_tbl)}"\./, "#{owner_alias_quoted}.")
 
           <<-SQL.squish
-            COALESCE((
-              SELECT MAX(#{target_table_quoted}.#{conn.quote_column_name(ts_col)})
+            EXISTS (
+              SELECT 1
               FROM #{owner_table_quoted} AS #{owner_alias_quoted}
               #{joins_with_alias}
               WHERE #{owner_alias_quoted}.#{conn.quote_column_name(model.primary_key)} =
                     #{owner_table_quoted}.#{conn.quote_column_name(model.primary_key)}
-            ), #{epoch_literal(conn)})
+                AND #{target_table_quoted}.#{conn.quote_column_name(ts_col)} > #{last_synced_sql}
+            )
           SQL
         end
 
         # -------------------------- has_* :through -------------------------
-        # MAX(timestamp) over the source table joined via the through table.
+        # A source row reached via the through table changed after the last sync.
         # Handles nested :through and self-joins by aliasing source/join tables.
-        def through_dependency_timestamp_sql(model, reflection, conn)
+        def through_dependency_changed_sql(model, reflection, conn, last_synced_sql)
           through    = reflection.through_reflection
           source     = reflection.source_reflection
           ts_col     = dep_timestamp_column(reflection.klass)
-          return epoch_literal(conn) unless ts_col
+          return nil unless ts_col
 
           # Chains with more than one intermediate table need more joins than
           # this method emits: let ActiveRecord build them.
           if through.through_reflection || source.try(:through_reflection)
-            return through_via_activerecord_sql(model, reflection, ts_col, conn)
+            return through_via_activerecord_sql(model, reflection, ts_col, conn, last_synced_sql)
           end
 
           owner_tbl   = model.table_name
@@ -459,14 +461,18 @@ module Etlify
             end
           end
 
+          where_preds = owner_to_through_preds + [
+            "#{q_alias(conn, src_alias)}.#{qc(conn, ts_col)} > #{last_synced_sql}",
+          ]
+
           <<-SQL.squish
-            COALESCE((
-              SELECT MAX(#{q_alias(conn, src_alias)}.#{qc(conn, ts_col)})
+            EXISTS (
+              SELECT 1
               FROM #{qt(conn, through_tbl)}
               INNER JOIN #{aliased_table(conn, source_tbl, src_alias)}
                 ON #{join_on}
-              WHERE #{owner_to_through_preds.map { |p| "(#{p})" }.join(' AND ')}
-            ), #{epoch_literal(conn)})
+              WHERE #{where_preds.map { |p| "(#{p})" }.join(' AND ')}
+            )
           SQL
         end
 
@@ -506,41 +512,6 @@ module Etlify
 
         def timestamp_column_for_model(model)
           dep_timestamp_column(model)
-        end
-
-        # Adapter-agnostic "greatest":
-        # - PostgreSQL -> GREATEST(a, b, c)
-        # - SQLite/others -> MAX(a, b, c)
-        # Accepts either a variadic list of Arel nodes or an array.
-        def greatest_arel(conn, *parts)
-          exprs = parts.flatten.compact
-          return exprs.first || epoch_arel(conn) if exprs.length <= 1
-
-          Arel::Nodes::NamedFunction.new(greatest_function_name(conn), exprs)
-        end
-
-        def fn_coalesce(_conn)
-          "COALESCE"
-        end
-
-        # Adapter-agnostic "epoch" as an Arel node.
-        # - PostgreSQL -> CAST('1970-01-01 00:00:00' AS TIMESTAMP)
-        # - SQLite (default in tests) -> DATETIME('1970-01-01 00:00:00')
-        def epoch_arel(conn)
-          if conn.adapter_name =~ /postgres/i
-            Arel::Nodes::NamedFunction.new(
-              "CAST", [Arel.sql("'1970-01-01 00:00:00' AS TIMESTAMP")]
-            )
-          else
-            Arel::Nodes::NamedFunction.new(
-              "DATETIME", [Arel.sql("'1970-01-01 00:00:00'")]
-            )
-          end
-        end
-
-        def greatest_function_name(conn)
-          adapter = conn.adapter_name.to_s.downcase
-          adapter.include?("postgres") ? "GREATEST" : "MAX"
         end
 
         # String literal of the epoch for raw SQL fragments.
