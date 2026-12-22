@@ -1163,6 +1163,76 @@ RSpec.describe Etlify::StaleRecords::Finder do
     end
   end
 
+  # -------------------- since: (incremental pass) --------------------
+
+  describe "since: (incremental pass)" do
+    let(:since) { now - 60 }
+
+    def incremental_user_ids
+      described_class.call(crm_name: :hubspot, since: since)[User][:hubspot].pluck(:id)
+    end
+
+    it "keeps a record changed after since" do
+      user = User.create!(email: "changed@x.x", updated_at: now)
+      create_sync!(user, crm: :hubspot, last_synced_at: now - 120)
+
+      expect(incremental_user_ids).to include(user.id)
+    end
+
+    it "keeps a record whose dependency changed after since" do
+      user = User.create!(email: "dep@x.x", updated_at: now - 300)
+      create_sync!(user, crm: :hubspot, last_synced_at: now - 120)
+      user.notes.create!(body: "n", updated_at: now)
+
+      expect(incremental_user_ids).to include(user.id)
+    end
+
+    it "keeps a never synced record whatever its age" do
+      user = User.create!(email: "never@x.x", updated_at: now - 300)
+
+      expect(incremental_user_ids).to include(user.id)
+    end
+
+    it "keeps a record in error whatever its age" do
+      user = User.create!(email: "error@x.x", updated_at: now - 300)
+      create_sync!(user, crm: :hubspot, last_synced_at: now - 400, error_count: 1)
+
+      expect(incremental_user_ids).to include(user.id)
+    end
+
+    it "leaves out a stale record whose last change predates since" do
+      user = User.create!(email: "old@x.x", updated_at: now - 300)
+      create_sync!(user, crm: :hubspot, last_synced_at: now - 400)
+
+      expect(incremental_user_ids).not_to include(user.id)
+    end
+
+    it "leaves out a record changed after since but synced since then" do
+      user = User.create!(email: "synced@x.x", updated_at: now)
+      create_sync!(user, crm: :hubspot, last_synced_at: now + 10)
+
+      expect(incremental_user_ids).not_to include(user.id)
+    end
+
+    it "still applies stale_scope to the candidates" do
+      kept = User.create!(email: "market-incr@x.x", updated_at: now)
+      User.create!(email: "other-incr@x.x", updated_at: now)
+      expect(User).to receive(:etlify_crms).at_least(:once).and_return(
+        {
+          hubspot: {
+            adapter: Etlify::Adapters::NullAdapter.new,
+            match_by: {property: :id, value: :id},
+            crm_object_type: "contacts",
+            dependencies: [:notes],
+            stale_scope: -> { where("email LIKE ?", "%market%") },
+          },
+        }
+      )
+
+      expect(incremental_user_ids).to eq([kept.id])
+    end
+  end
+
   # -------------------- stale_scope filtering -------------------------
 
   describe "stale_scope filtering" do

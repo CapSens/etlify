@@ -20,9 +20,13 @@ module Etlify
         #
         # models   - Optional Array of model classes to restrict the search.
         # crm_name - Optional Symbol/String to target a single CRM.
+        # since    - Optional Time. When given, only records that may have
+        #            become stale after it are considered (see
+        #            candidate_ids_sql); a record that was already stale
+        #            before it and is not retried is missed.
         #
         # Returns a Hash.
-        def call(models: nil, crm_name: nil)
+        def call(models: nil, crm_name: nil, since: nil)
           targets = models || etlified_models(crm_name: crm_name)
 
           targets.each_with_object({}) do |model, out|
@@ -32,7 +36,7 @@ module Etlify
             next if crms.empty?
 
             out[model] = crms.each_with_object({}) do |crm, per_crm|
-              per_crm[crm] = stale_relation_for(model, crm_name: crm)
+              per_crm[crm] = stale_relation_for(model, crm_name: crm, since: since)
             end
           end
         end
@@ -99,7 +103,7 @@ module Etlify
         # is decided before stale_scope runs. When few records are stale, an
         # expensive scope is then evaluated against a handful of ids, if at
         # all, instead of against the whole table.
-        def stale_relation_for(model, crm_name:)
+        def stale_relation_for(model, crm_name:, since: nil)
           conn       = model.connection
           owner_tbl  = model.table_name
           owner_arel = arel_table(model)
@@ -161,6 +165,21 @@ module Etlify
             )
           end
 
+          candidate_ids = nil
+          if since
+            candidate_ids_sql = candidate_ids_sql(
+              model,
+              crm_name: crm_name,
+              conn: conn,
+              since: since,
+              qualified_pk_sql: qualified_pk_sql
+            )
+            # Read now rather than nested: given the exact ids, the planner
+            # checks staleness per candidate instead of guessing their number.
+            candidate_ids = conn.select_values(candidate_ids_sql)
+            inner_rel = inner_rel.where(owner_arel[model.primary_key].in(candidate_ids))
+          end
+
           sub_sql   = inner_rel.to_sql
 
           # Key point: alias the subquery as the real table name so AR's pluck(:id)
@@ -182,10 +201,66 @@ module Etlify
           stale_scope = model.etlify_crms.dig(crm_name, :stale_scope)
           if stale_scope
             scoped_ids = model.instance_exec(&stale_scope).select(model.primary_key)
+            # Restricted to the candidates inside the scope's own subquery: the
+            # planner does not push the candidates of the outer query into it,
+            # and would evaluate the scope over the whole table.
+            scoped_ids = scoped_ids.where(model.primary_key => candidate_ids) if candidate_ids
             outer.where(id: scoped_ids)
           else
             outer
           end
+        end
+
+        # ---------- Incremental candidates ----------
+
+        # SQL selecting the ids of the records that may have become stale after
+        # `since`:
+        #   - never synced, or synced without a last_synced_at;
+        #   - in error, so that failed syncs keep being retried;
+        #   - changed after `since`, themselves or through a dependency.
+        #
+        # Each branch is driven from the rows that qualify in its own table:
+        # its cost follows the number of changes when that table has an index
+        # on its timestamp column, and is one scan of the table otherwise.
+        def candidate_ids_sql(model, crm_name:, conn:, since:, qualified_pk_sql:)
+          owner_qt = qt(conn, model.table_name)
+          since_sql = conn.quote(since)
+          sync_qt = qt(conn, CrmSynchronisation.table_name)
+          sync_of_model_sql =
+            "#{sync_qt}.#{qc(conn, 'resource_type')} = #{conn.quote(model.name)} " \
+            "AND #{sync_qt}.#{qc(conn, 'crm_name')} = #{conn.quote(crm_name.to_s)}"
+
+          branches = [
+            <<-SQL.squish,
+              SELECT #{qualified_pk_sql} FROM #{owner_qt}
+              WHERE NOT EXISTS (
+                SELECT 1 FROM #{sync_qt}
+                WHERE #{sync_of_model_sql} AND #{sync_qt}.#{qc(conn, 'resource_id')} = #{qualified_pk_sql}
+              )
+            SQL
+            <<-SQL.squish,
+              SELECT #{sync_qt}.#{qc(conn, 'resource_id')} FROM #{sync_qt}
+              WHERE #{sync_of_model_sql}
+                AND (#{sync_qt}.#{qc(conn, 'last_synced_at')} IS NULL OR #{sync_qt}.#{qc(conn, 'error_count')} > 0)
+            SQL
+          ]
+
+          owner_ts_col = timestamp_column_for_model(model)
+          if owner_ts_col
+            branches <<
+              "SELECT #{qualified_pk_sql} FROM #{owner_qt} WHERE #{owner_qt}.#{qc(conn, owner_ts_col)} > #{since_sql}"
+          end
+
+          deps = Array(model.etlify_crms.dig(crm_name.to_sym, :dependencies)).map(&:to_sym)
+          deps.each do |dep_name|
+            reflection = model.reflect_on_association(dep_name)
+            next unless reflection
+
+            condition = dependency_changed_sql(model, reflection, conn, since_sql)
+            branches << "SELECT #{qualified_pk_sql} FROM #{owner_qt} WHERE #{condition}" if condition
+          end
+
+          branches.join(" UNION ")
         end
 
         # ---------- Max sync errors resolution ----------

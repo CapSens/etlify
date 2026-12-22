@@ -7,32 +7,49 @@ module Etlify
     class BatchSync
       DEFAULT_BATCH_SIZE = 1_000
 
+      # An incremental pass looks this far back before the previous pass
+      # started: a transaction committed after that start may carry an older
+      # updated_at.
+      INCREMENTAL_OVERLAP = 5.minutes
+
       # Public: Run a batch sync over all stale records.
       #
       # models:     Optional Array<Class> to restrict scanned models.
       # crm_name:   Optional Symbol/String; restrict processing to this CRM.
       # async:      true => enqueue jobs; false => perform inline.
       # batch_size: # of ids per batch.
+      # incremental: true => only consider records that may have become stale
+      #              since the previous pass over the same models and CRM
+      #              (see Finder.call's since:). Without a previous pass, or
+      #              with a cache store that keeps nothing, the pass is full.
+      #              Run a full pass periodically: a record that was already
+      #              stale and whose sync vanished without recording an error
+      #              is only found again by a full pass.
       #
-      # Returns a Hash with :total, :per_model, :errors.
+      # Returns a Hash with :total, :per_model, :errors and :since (nil for a
+      # full pass).
       def self.call(
         models: nil,
         crm_name: nil,
         async: true,
-        batch_size: DEFAULT_BATCH_SIZE
+        batch_size: DEFAULT_BATCH_SIZE,
+        incremental: false
       )
         new(
           models: models,
           crm_name: crm_name,
           async: async,
-          batch_size: batch_size
+          batch_size: batch_size,
+          incremental: incremental
         ).call
       end
 
-      def initialize(models:, crm_name:, async:, batch_size:)
+      def initialize(models:, crm_name:, async:, batch_size:, incremental: false)
         @models     = models
         @crm_name   = crm_name&.to_sym
         @async      = !!async
+        @incremental = incremental
+        @rate_limited = false
         @batch_size = Integer(batch_size, exception: false)
         if @batch_size.nil? || @batch_size < 1
           raise ArgumentError, "batch_size must be an integer >= 1"
@@ -40,11 +57,16 @@ module Etlify
       end
 
       def call
-        if @async
-          call_async
-        else
-          call_sync
-        end
+        started_at = Time.current
+        @since = previous_pass_started_at&.-(INCREMENTAL_OVERLAP) if @incremental
+
+        stats = @async ? call_async : call_sync
+        stats[:since] = @since
+
+        # Records left over by a rate limited inline pass are stale since
+        # before started_at: the next incremental pass must still see them.
+        Etlify.config.cache_store.write(watermark_key, started_at) unless @rate_limited
+        stats
       end
 
       private
@@ -96,7 +118,16 @@ module Etlify
       end
 
       def stale_results
-        Finder.call(models: @models, crm_name: @crm_name)
+        Finder.call(models: @models, crm_name: @crm_name, since: @since)
+      end
+
+      def previous_pass_started_at
+        Etlify.config.cache_store.read(watermark_key)
+      end
+
+      def watermark_key
+        models_key = @models ? @models.map(&:name).sort.join(",") : "all"
+        "etlify:stale_records:last_pass:#{@crm_name || 'all'}:#{models_key}"
       end
 
       # Process one model's stale relation inline (sync mode).
@@ -114,7 +145,10 @@ module Etlify
 
           service = Etlify::Synchronizer.call(record, crm_name: crm_name)
           # The quota holds for every remaining record: the next run picks them up.
-          break if service == :rate_limited
+          if service == :rate_limited
+            @rate_limited = true
+            break
+          end
 
           count += 1
           errors += 1 if service == :error

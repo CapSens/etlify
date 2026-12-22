@@ -381,6 +381,9 @@ Etlify::StaleRecords::BatchSync.call(async: false)
 
 # Adjust SQL batch size (number of IDs per batch)
 Etlify::StaleRecords::BatchSync.call(batch_size: 1_000)
+
+# Only look at what changed since the previous pass (see below)
+Etlify::StaleRecords::BatchSync.call(crm_name: :hubspot, incremental: true)
 ```
 
 **Return value**
@@ -390,7 +393,8 @@ The method returns a stats Hash:
 {
   total:     Integer,              # number of records processed (or counted)
   per_model: { “User” => 42, ...}, # per-model breakdown
-  errors:    Integer               # number of errors in async:false mode
+  errors:    Integer,              # number of errors in async:false mode
+  since:     Time or nil           # lower bound of an incremental pass, nil for a full pass
 }
 ```
 
@@ -420,6 +424,42 @@ The method returns a stats Hash:
 
 > Individual `model.crm_sync!` calls still use `SyncJob` (one job per record)
 > for immediate, on-demand sync. `BatchSyncJob` is used only by `BatchSync`.
+
+### Incremental passes
+
+A full pass tests every row of every etlified table, so its cost grows with
+the tables, not with what changed. With `incremental: true`, a pass only
+tests the records that may have become stale since the **previous pass over
+the same `crm_name` and `models`**:
+
+- records never synced, or synced without a `last_synced_at`;
+- records whose last sync failed (`error_count > 0`), so they keep being retried;
+- records changed after the previous pass started, themselves or through a
+  declared dependency.
+
+The start of each pass (full or incremental) is kept in
+`Etlify.config.cache_store`, and an incremental pass looks back
+`BatchSync::INCREMENTAL_OVERLAP` (5 minutes) further, for transactions
+committed after that start with an older `updated_at`. Without a recorded
+pass, or with a cache store that keeps nothing, the pass is full. An inline
+pass (`async: false`) cut short by a rate limit does not record its start.
+
+**Keep a periodic full pass** (e.g. nightly). An incremental pass misses a
+record that was already stale before the previous pass and is not in error,
+for instance one whose job vanished, or one that entered its `stale_scope`
+without changing itself.
+
+```ruby
+# Every 5 minutes
+Etlify::StaleRecords::BatchSync.call(crm_name: :hubspot, incremental: true)
+
+# Every night
+Etlify::StaleRecords::BatchSync.call(crm_name: :hubspot)
+```
+
+The changed records are found from each table's changed rows: index the
+timestamp column (`updated_at`) of large dependency tables, otherwise each
+incremental pass scans them.
 
 ### Rate limiting
 
